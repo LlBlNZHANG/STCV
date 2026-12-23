@@ -1,0 +1,387 @@
+#----------------------------------------------------------------#
+# UniV2X: End-to-End Autonomous Driving through V2X Cooperation  #
+# Source code: https://github.com/AIR-THU/UniV2X                 #
+# Copyright (c) DAIR-V2X. All rights reserved.                   #
+# Contact: yuhaibao94@gmail.com                                   #
+#----------------------------------------------------------------#
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import sys
+import os as _os
+_V2_4D_DIR = _os.path.join(
+    _os.path.dirname(_os.path.abspath(__file__)),
+    "../../../../G0-G1-G2/V2/V2-4D_joint_finetuning"
+)
+if _V2_4D_DIR not in sys.path:
+    sys.path.insert(0, _V2_4D_DIR)
+from mmdet3d.models.detectors.mvx_two_stage import MVXTwoStageDetector
+
+
+class MultiAgent(MVXTwoStageDetector):
+    def __init__(self, model_ego_agent, model_other_agents={}):
+        super(MultiAgent, self).__init__()
+        self.model_ego_agent = model_ego_agent
+
+        self.other_agent_names = []
+        self.pc_range_dict = {}
+        for name_other_agent, model_other_agent in model_other_agents.items():
+            setattr(self, name_other_agent, model_other_agent)
+            self.other_agent_names.append(name_other_agent)
+            if hasattr(model_other_agent, 'pc_range'):
+                self.pc_range_dict[name_other_agent] = model_other_agent.pc_range
+
+        # V2-4D: registered as nn.Module so params appear in state_dict / optimizer.
+        # Set by attach_innovation3() BEFORE optimizer and DDP construction.
+        self.innovation3_module = None  # Innovation3LearnableFusion (trainable)
+        self.v2_predictor       = None  # V2UtilityPredictor         (frozen)
+
+        # STCVFeatureExtractor is stateless (no parameters); stored as plain attr.
+        self._stcv_extractor = None
+
+        # Lightweight diagnostics — only scalars/shapes, no live tensors.
+        self._v2_4d_debug = {}
+
+    # ------------------------------------------------------------------
+    # V2-4D: attach Innovation-3 components
+    # ------------------------------------------------------------------
+
+    def attach_innovation3(self, innovation3_module, v2_predictor):
+        """
+        Register Innovation-3 modules before optimizer / DDP construction.
+
+        Args:
+            innovation3_module: Innovation3LearnableFusion  (trainable)
+            v2_predictor:       V2UtilityPredictor          (frozen)
+        """
+        self.innovation3_module = innovation3_module
+        self.v2_predictor = v2_predictor
+
+        for p in self.v2_predictor.parameters():
+            p.requires_grad = False
+        self.v2_predictor.eval()
+
+        for p in self.innovation3_module.parameters():
+            p.requires_grad = True
+
+    def attach_stcv_extractor(self, extractor):
+        """Attach STCVFeatureExtractor (stateless, no nn.Module registration needed)."""
+        self._stcv_extractor = extractor
+
+    # ------------------------------------------------------------------
+    # P4 candidate extraction + V2 utility (all detached from graph)
+    # ------------------------------------------------------------------
+
+    def _extract_candidates(self, pv, pi_aligned, warp_valid, device):
+        """
+        Enumerate all 12500 = 5*50*50 P4 candidates and compute:
+          - 127-D spatial features via STCVFeatureExtractor
+          - V2 utility magnitude and sign probability (frozen predictor)
+          - V2 accept mask (u_hat > 0)
+
+        All returned tensors are detached — gradient flows only through
+        dense_occ_feat in the Innovation-3 path.
+
+        Args:
+            pv:         [1, 5, 200, 200]  ego soft probability  (detach before calling)
+            pi_aligned: [1, 5, 200, 200]  aligned infra prob    (detach before calling)
+            warp_valid: [1, 200, 200]     warp valid mask
+
+        Returns:
+            dict of detached tensors
+        """
+        ext   = self._stcv_extractor
+        pv_s  = pv[0]           # [5, 200, 200]
+        pi_s  = pi_aligned[0]
+        w_s   = warp_valid[0]
+
+        feats, hs, rs, cs = [], [], [], []
+        for h in range(5):
+            for r in range(50):
+                for c in range(50):
+                    feats.append(ext.extract_127_features(pv_s, pi_s, w_s, h, r, c))
+                    hs.append(h); rs.append(r); cs.append(c)
+
+        features_127 = torch.stack(feats).to(device)                   # [12500, 127]
+        horizons     = torch.tensor(hs, dtype=torch.long, device=device)
+        patch_rs     = torch.tensor(rs, dtype=torch.long, device=device)
+        patch_cs     = torch.tensor(cs, dtype=torch.long, device=device)
+
+        # V2 utility — frozen, no gradient
+        self.v2_predictor.eval()
+        with torch.no_grad():
+            mag, sign_logit = self.v2_predictor(features_127.detach())
+            sign_prob        = sign_logit.sigmoid()
+            v2_accept        = (mag * (2 * sign_prob - 1) > 0).to(torch.uint8)
+
+        return {
+            "horizons":     horizons,
+            "patch_rs":     patch_rs,
+            "patch_cs":     patch_cs,
+            "features_127": features_127.detach(),
+            "v2_mag":       mag.detach(),
+            "v2_sign_prob": sign_prob.detach(),
+            "v2_accept":    v2_accept,
+        }
+
+    # ------------------------------------------------------------------
+    # Innovation-3 loss (computed inside forward_train)
+    # ------------------------------------------------------------------
+
+    def _compute_inn3_loss(self, dense_occ_feat, pv_detached,
+                           other_agent_results, device, gt_occ_binary=None):
+        """
+        Full Innovation-3 forward pass with online exact binary label.
+
+        Gradient path:
+            L_att → Inn3 MLP → roi_feat (gradient ON) → dense_occ_feat
+            features_127 / v2_mag / v2_sign_prob / labels — all detached.
+
+        Args:
+            dense_occ_feat:   [1, 5, 256, 200, 200]  with gradient
+            pv_detached:      [1, 5, 200, 200]        detached
+            other_agent_results: dict from infra forward
+            device:           torch.device
+            gt_occ_binary:    [1, 5, 200, 200] int tensor {0,1,255} or None
+                              When None, falls back to proxy label (smoke test only).
+        """
+        # ── Pi_aligned: best-effort from fusion_aux, fallback to Pv ──────
+        pi_aligned  = pv_detached.clone()
+        warp_valid  = torch.ones(1, 200, 200, dtype=torch.bool, device=device)
+
+        ego_occ = self.model_ego_agent.occ_head
+        for oout in other_agent_results.values():
+            occ_data = oout if isinstance(oout, dict) else {}
+            inf_prob = occ_data.get("occ", {})
+            if isinstance(inf_prob, dict):
+                inf_prob = inf_prob.get("univ2x_occ_prob_data", None)
+            if inf_prob is not None:
+                veh2inf = occ_data.get("ego2other_rt")
+                if veh2inf is not None:
+                    with torch.no_grad():
+                        _, _, fusion_aux = ego_occ.occ_prob_fusion(
+                            pv_detached, inf_prob.unsqueeze(0), veh2inf
+                        )
+                        pi_aligned = fusion_aux["Pi_aligned"]
+                        warp_valid = fusion_aux["warp_valid_mask"]
+            break
+
+        # ── Extract P4 candidates + V2 utility (all detached) ─────────────
+        cand  = self._extract_candidates(
+            pv_detached, pi_aligned.detach(), warp_valid, device
+        )
+        n_all = int(cand["horizons"].shape[0])
+        n_acc = int(cand["v2_accept"].sum().item())
+
+        self._v2_4d_debug = {
+            "dense_occ_feat_shape": tuple(dense_occ_feat.shape),
+            "candidate_count":      n_all,
+            "v2_accept_count":      n_acc,
+            "g0_count":  0,
+            "g01_count": 0,
+            "g1_count":  0,
+        }
+
+        if n_acc == 0:
+            return {}
+
+        # ── Innovation-3 predict gates ─────────────────────────────────────
+        # roi_feat inside predict_gates retains gradient through dense_occ_feat.
+        # All offline features are detached (enforced inside predict_gates).
+        gates, logits, accept_mask = self.innovation3_module.predict_gates(
+            future_states=dense_occ_feat,
+            horizons=cand["horizons"],
+            patch_rs=cand["patch_rs"],
+            patch_cs=cand["patch_cs"],
+            v2_accept=cand["v2_accept"],
+            features_127=cand["features_127"],
+            v2_mag=cand["v2_mag"],
+            v2_sign_prob=cand["v2_sign_prob"],
+        )
+
+        self._v2_4d_debug.update({
+            "g0_count":  int((gates == 0.0).sum().item()),
+            "g01_count": int((gates == 0.1).sum().item()),
+            "g1_count":  int((gates == 1.0).sum().item()),
+        })
+
+        # ── Online Exact Binary Label  y_att = 1[U_R(0.1) > U_R(1.0) + EPS] ─
+        # Strict translation of V2-4C-2A compute_curves; all under no_grad.
+        # Falls back to proxy (Pi_mean > Pv_mean) when GT is not available.
+        h_acc = cand["horizons"][accept_mask]
+        r_acc = cand["patch_rs"][accept_mask]
+        c_acc = cand["patch_cs"][accept_mask]
+
+        if gt_occ_binary is not None:
+            try:
+                from online_label import (
+                    compute_binary_oracle_label_online,
+                    compute_per_horizon_baseline_stats,
+                    assert_gt_encoding_compatible,
+                )
+                # GT encoding runtime check (once per training session)
+                if not getattr(self, "_gt_enc_checked", False):
+                    assert_gt_encoding_compatible(gt_occ_binary, label="train")
+                    self._gt_enc_checked = True
+
+                # Ov = ego binary occupancy from current Pv
+                ov = (pv_detached > 0.1).long()      # [1, T, 200, 200]
+                tp_t, fp_t, fn_t = compute_per_horizon_baseline_stats(ov, gt_occ_binary)
+
+                labels = compute_binary_oracle_label_online(
+                    pv        = pv_detached,
+                    pi_aligned= pi_aligned.detach(),
+                    ov        = ov,
+                    gt        = gt_occ_binary,
+                    warp_valid= warp_valid,
+                    horizons  = h_acc,
+                    patch_rs  = r_acc,
+                    patch_cs  = c_acc,
+                    tp_t      = tp_t,
+                    fp_t      = fp_t,
+                    fn_t      = fn_t,
+                )
+                n_pos = int(labels.sum().item())
+                self._v2_4d_debug.update({
+                    "label_positive_count": n_pos,
+                    "label_positive_rate":  float(n_pos) / max(n_acc, 1),
+                    "label_source":         "exact",
+                })
+            except Exception as _e:
+                # Fallback to proxy if GT path fails
+                labels = torch.zeros(n_acc, device=device)
+                for i in range(n_acc):
+                    h = int(h_acc[i]); r = int(r_acc[i]); c = int(c_acc[i])
+                    r0, r1 = r * 4, r * 4 + 4; c0, c1 = c * 4, c * 4 + 4
+                    labels[i] = 1.0 if (
+                        pi_aligned[0, h, r0:r1, c0:c1].mean() >
+                        pv_detached[0, h, r0:r1, c0:c1].mean()
+                    ) else 0.0
+                self._v2_4d_debug["label_source"] = f"proxy(fallback:{_e})"
+        else:
+            # No GT available: proxy label
+            labels = torch.zeros(n_acc, device=device)
+            for i in range(n_acc):
+                h = int(h_acc[i]); r = int(r_acc[i]); c = int(c_acc[i])
+                r0, r1 = r * 4, r * 4 + 4; c0, c1 = c * 4, c * 4 + 4
+                labels[i] = 1.0 if (
+                    pi_aligned[0, h, r0:r1, c0:c1].mean() >
+                    pv_detached[0, h, r0:r1, c0:c1].mean()
+                ) else 0.0
+            self._v2_4d_debug["label_source"] = "proxy(no_gt)"
+
+        # ── BCE loss ───────────────────────────────────────────────────────
+        if logits.numel() > 0:
+            loss_att = F.binary_cross_entropy_with_logits(logits, labels)
+        else:
+            loss_att = logits.new_zeros(1)[0]
+
+        self._v2_4d_debug["loss_att"] = float(loss_att.item())
+
+        return {"inn3.loss_att": loss_att}
+
+    # ------------------------------------------------------------------
+    # Standard forward entry points — public interface unchanged
+    # ------------------------------------------------------------------
+
+    def forward(self, ego_agent_data=None, other_agent_data_dict={},
+                return_loss=True, w_label=True, **kwargs):
+        if return_loss:
+            return self.forward_train(
+                ego_agent_data=ego_agent_data,
+                other_agent_data_dict=other_agent_data_dict,
+                return_loss=return_loss,
+                **kwargs,
+            )
+        else:
+            return self.forward_test(
+                ego_agent_data=ego_agent_data,
+                other_agent_data_dict=other_agent_data_dict,
+                return_loss=return_loss,
+                w_label=w_label,
+                **kwargs,
+            )
+
+    def forward_train(self, ego_agent_data=None, other_agent_data_dict={},
+                      return_loss=True, **kwargs):
+        # UniV2X TODO: hardcode with 'img_metas'
+        kwargs.pop('img_metas')
+
+        # Infrastructure forward — frozen, no gradient
+        with torch.no_grad():
+            other_agent_results = {}
+            for name_other_agent in self.other_agent_names:
+                loss_other, univ2x_outs_other = getattr(self, name_other_agent)(
+                    return_loss=return_loss,
+                    **(other_agent_data_dict[name_other_agent]),
+                    **kwargs,
+                )
+                univ2x_outs_other['ego2other_rt'] = \
+                    other_agent_data_dict[name_other_agent]['veh2inf_rt']
+                univ2x_outs_other['pc_range'] = self.pc_range_dict[name_other_agent]
+                other_agent_results[name_other_agent] = univ2x_outs_other
+
+        # Ego forward — returns (loss_dict, univ2x_outs)
+        # V2-4D: occ_head.forward_train sets return_occ_feature=True for ego+coop,
+        # placing dense_occ_feat [1,5,256,200,200] in univ2x_outs["dense_occ_feat"].
+        loss, univ2x_outs = self.model_ego_agent(
+            return_loss=return_loss,
+            other_agent_results=other_agent_results,
+            **ego_agent_data,
+            **kwargs,
+        )
+
+        # V2-4D Innovation-3: compute and add BCE loss when module is attached
+        if (
+            self.innovation3_module is not None
+            and self.v2_predictor is not None
+            and self._stcv_extractor is not None
+        ):
+            dense_occ_feat = univ2x_outs.get("dense_occ_feat", None)
+            if dense_occ_feat is not None:
+                device = dense_occ_feat.device
+
+                # Derive Pv (detached) from pred_prob applied to dense_occ_feat
+                ego_occ = self.model_ego_agent.occ_head
+                with torch.no_grad():
+                    probs = [ego_occ.pred_prob[ti](dense_occ_feat.detach()[:, ti])
+                             for ti in range(5)]
+                    pv_detached = (torch.stack(probs, dim=1)
+                                   .permute(0, 2, 1, 3, 4)
+                                   .squeeze(1)
+                                   .sigmoid())
+
+                inn3_loss = self._compute_inn3_loss(
+                    dense_occ_feat, pv_detached, other_agent_results, device,
+                    gt_occ_binary=univ2x_outs.get("gt_occ_binary", None),
+                )
+                # Only scalars enter loss dict — no diagnostics here
+                loss.update(inn3_loss)
+
+        # Runner-compatible: always return loss dict only
+        return loss
+
+    def forward_test(self, ego_agent_data=None, other_agent_data_dict={},
+                     w_label=True, return_loss=False, **kwargs):
+        other_agent_results = {}
+        for name_other_agent in self.other_agent_names:
+            other_agent_result = getattr(self, name_other_agent)(
+                return_loss=return_loss,
+                w_label=w_label,
+                **(other_agent_data_dict[name_other_agent]),
+                **kwargs,
+            )
+            other_agent_result[0]['ego2other_rt'] = \
+                other_agent_data_dict[name_other_agent]['veh2inf_rt']
+            other_agent_result[0]['pc_range'] = self.pc_range_dict[name_other_agent]
+            other_agent_results[name_other_agent] = other_agent_result
+
+        result = self.model_ego_agent(
+            return_loss=return_loss,
+            w_label=w_label,
+            other_agent_results=other_agent_results,
+            **ego_agent_data,
+            **kwargs,
+        )
+        return result

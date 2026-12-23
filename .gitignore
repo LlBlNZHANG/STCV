@@ -1,0 +1,14 @@
+runs/
+*.jsonl
+**/runs/
+__pycache__/
+*.pyc
+*.pt
+*.pth
+*.ckpt
+datasets/
+ckpts/
+G0-G1-G2/
+data/
+audit_archive/
+*.bak*
